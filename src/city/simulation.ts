@@ -10,13 +10,12 @@ import {
   ZONE_CATALOG,
   ZONE_ROAD_RANGE,
 } from './catalog';
+import { runCivilTrafficAssignment } from './engineering';
 import {
   addRoadSegmentToGraph,
-  buildAdjacency,
   computeHighwayConnectivity,
   dist2D,
   findNearestRoadEdge,
-  findShortestRoadPath,
   getNodeMap,
   isPointUnlocked,
   isRiverAt,
@@ -29,10 +28,13 @@ import type {
   BuildingRecord,
   CityMetrics,
   CityState,
+  DemandScenario,
   District,
   FacilityKind,
   FacilityRecord,
+  IntersectionControl,
   MapTile,
+  OneWayMode,
   RoadEdge,
   RoadType,
   TaxRates,
@@ -384,89 +386,23 @@ export function recomputeSimulation(state: CityState, advanceGrowth = false): Ci
     lot.serviceScore = Math.max(0, Math.min(100, Math.round(serviceScore)));
   }
 
-  // 5. Traffic simulation on the road graph using A*
-  for (const e of edges) {
-    e.trafficVolume = 0;
-  }
-  const adj = buildAdjacency(edges);
+  // 5. Real Civil Engineering Traffic Assignment:
+  //    Multi-iteration MSA Wardrop User Equilibrium, Gravity trip distribution,
+  //    BPR travel time, PCE heavy trucks, Webster intersection delay, AASHTO SSD & runoff.
+  const demandMultiplier: DemandScenario = state.settings.demandMultiplier ?? 1.0;
+  const engineeringSummary = runCivilTrafficAssignment(nodes, edges, lots, buildings, demandMultiplier);
   const edgeById = new Map<string, RoadEdge>();
   for (const e of edges) edgeById.set(e.id, e);
 
-  const gateway = nodes.find((n) => n.isGateway);
-  const resLots = lots.filter((l) => l.zone === 'residential' && l.buildingId && l.roadEdgeId);
-  const jobLots = lots.filter(
-    (l) => (l.zone === 'commercial' || l.zone === 'industrial') && l.buildingId && l.roadEdgeId,
-  );
-
-  const getEdgeStartNode = (edgeId: string | null): string | null => {
-    if (!edgeId) return null;
-    const e = edgeById.get(edgeId);
-    return e ? e.from : null;
-  };
-
-  // Sample commuting flows from residential buildings to jobs & highway gateway
-  for (const rLot of resLots) {
-    const rb = buildingById.get(rLot.buildingId!);
-    const rEdge = rLot.roadEdgeId ? edgeById.get(rLot.roadEdgeId) : null;
-    if (!rb || !rEdge) continue;
-    const trips = rb.residents * 1.45;
-    rEdge.trafficVolume += trips * 0.65;
-
-    const rNode = getEdgeStartNode(rLot.roadEdgeId);
-    if (!rNode) continue;
-
-    // Pick closest job lot + highway entrance for deterministic realistic flow
-    let nearestJob: ZoneLot | null = null;
-    let bestD = Infinity;
-    for (const jl of jobLots) {
-      const d = dist2D(rLot.x, rLot.z, jl.x, jl.z);
-      if (d < bestD) {
-        bestD = d;
-        nearestJob = jl;
-      }
-    }
-
-    if (nearestJob && nearestJob.roadEdgeId) {
-      const jNode = getEdgeStartNode(nearestJob.roadEdgeId);
-      if (jNode && jNode !== rNode) {
-        const path = findShortestRoadPath(nodes, adj, rNode, jNode);
-        if (path) {
-          for (const eid of path) {
-            const pe = edgeById.get(eid);
-            if (pe) pe.trafficVolume += trips * 0.9;
-          }
-        }
-      }
-    }
-
-    if (gateway && gateway.id !== rNode) {
-      const hwPath = findShortestRoadPath(nodes, adj, rNode, gateway.id);
-      if (hwPath) {
-        for (const eid of hwPath) {
-          const pe = edgeById.get(eid);
-          if (pe) pe.trafficVolume += trips * 0.45;
-        }
-      }
-    }
-  }
-
-  // Commercial & industrial freight trips to highway
-  for (const jl of jobLots) {
-    const jb = buildingById.get(jl.buildingId!);
-    const jEdge = jl.roadEdgeId ? edgeById.get(jl.roadEdgeId) : null;
-    if (!jb || !jEdge) continue;
-    const freight = jb.jobs * (jl.zone === 'industrial' ? 1.8 : 1.3);
-    jEdge.trafficVolume += freight * 0.5;
-    if (gateway) {
-      const jNode = getEdgeStartNode(jl.roadEdgeId);
-      if (jNode && jNode !== gateway.id) {
-        const path = findShortestRoadPath(nodes, adj, jNode, gateway.id);
-        if (path) {
-          for (const eid of path) {
-            const pe = edgeById.get(eid);
-            if (pe) pe.trafficVolume += freight * 0.65;
-          }
-        }
+  // Subtle roadway noise (Leq dBA > 60) reduces residential tranquility & land value
+  for (const lot of lots) {
+    if (lot.zone === 'residential' && lot.roadEdgeId) {
+      const adjEdge = edgeById.get(lot.roadEdgeId);
+      const noise = adjEdge?.eng?.noiseDba ?? 38;
+      if (noise > 60) {
+        const penalty = Math.round((noise - 60) * 0.65);
+        lot.pollution = Math.min(100, lot.pollution + Math.round(penalty * 0.5));
+        lot.landValue = Math.max(8, lot.landValue - penalty);
       }
     }
   }
@@ -474,8 +410,6 @@ export function recomputeSimulation(state: CityState, advanceGrowth = false): Ci
   let congestionSum = 0;
   let activeEdges = 0;
   for (const e of edges) {
-    e.trafficVolume = Math.round(e.trafficVolume);
-    e.congestion = Math.round((e.trafficVolume / Math.max(1, e.capacity)) * 100) / 100;
     if (e.trafficVolume > 0) {
       congestionSum += Math.min(1, e.congestion);
       activeEdges += 1;
@@ -483,6 +417,7 @@ export function recomputeSimulation(state: CityState, advanceGrowth = false): Ci
   }
   const avgTrafficFlow =
     activeEdges === 0 ? 100 : Math.max(10, Math.round((1 - congestionSum / activeEdges) * 100));
+  const resLots = lots.filter((l) => l.zone === 'residential' && l.buildingId && l.roadEdgeId);
 
   // 6. Population, jobs & service coverage percentages
   let population = 0;
@@ -696,7 +631,14 @@ export function recomputeSimulation(state: CityState, advanceGrowth = false): Ci
   incomeIndustrial = Math.round(incomeIndustrial);
   const totalIncome = incomeResidential + incomeCommercial + incomeIndustrial;
 
-  const expenseRoads = Math.round(edges.reduce((sum, e) => sum + (nodeMap.has(e.from) && nodeMap.has(e.to) ? e.upkeep : 0), 0));
+  const expenseRoads = Math.round(
+    edges.reduce((sum, e) => {
+      if (!nodeMap.has(e.from) || !nodeMap.has(e.to)) return sum;
+      const life = e.eng?.pavementLifeYrs ?? 20;
+      const wearMul = life < 10 ? 1.35 : life < 16 ? 1.15 : 1.0;
+      return sum + e.upkeep * wearMul;
+    }, 0),
+  );
   let expenseUtilities = 0;
   let expenseServices = 0;
   for (const f of facilities) {
@@ -803,6 +745,7 @@ export function recomputeSimulation(state: CityState, advanceGrowth = false): Ci
         wasteSupply: Math.round(wasteSupply),
         wasteDemand: Math.round(wasteDemand),
       },
+      engineering: engineeringSummary,
     },
     progression: {
       stage: currentStage,
@@ -841,6 +784,9 @@ export function applyBuildRoad(
   return {
     ok: true,
     message: `Built ${check.isBridge ? 'bridge' : ROAD_CATALOG[type].label.toLowerCase()} ($${check.cost.toLocaleString()})`,
+    warning: check.gradeWarning
+      ? `Steep grade (${check.gradePct}% > AASHTO max ${check.maxAllowedGradePct}%)`
+      : undefined,
     state: next,
     createdId: createdEdgeIds[0],
   };
@@ -1105,6 +1051,72 @@ export function applyRenameDistrict(state: CityState, districtId: string, name: 
     ...state,
     districts: state.districts.map((d) => (d.id === districtId ? { ...d, name: trimmed } : d)),
   };
+}
+
+/** Toggle road edge one-way flow (two-way / forward / reverse) and re-run equilibrium assignment */
+export function applySetRoadOneWay(
+  state: CityState,
+  edgeId: string,
+  oneWay: OneWayMode,
+): ActionResult {
+  const edge = state.edges.find((e) => e.id === edgeId);
+  if (!edge) return { ok: false, message: 'Road not found', state };
+  const edges = state.edges.map((e) => (e.id === edgeId ? { ...e, oneWay } : e));
+  const next = recomputeSimulation({ ...state, edges }, false);
+  const label = oneWay === 'both' ? 'Two-way' : oneWay === 'forward' ? 'One-way (A→B)' : 'One-way (B→A)';
+  return { ok: true, message: `Set road to ${label}`, state: next };
+}
+
+/** Tune road posted speed limit (affects free-flow time, AASHTO SSD, BPR curve & noise dBA) */
+export function applySetRoadSpeedLimit(
+  state: CityState,
+  edgeId: string,
+  speedLimit: number,
+): ActionResult {
+  const edge = state.edges.find((e) => e.id === edgeId);
+  if (!edge) return { ok: false, message: 'Road not found', state };
+  const clamped = Math.max(25, Math.min(110, Math.round(speedLimit)));
+  const edges = state.edges.map((e) => (e.id === edgeId ? { ...e, speedLimit: clamped } : e));
+  const next = recomputeSimulation({ ...state, edges }, false);
+  return { ok: true, message: `Speed limit set to ${clamped} km/h`, state: next };
+}
+
+/** Change intersection control (stop / signal / roundabout) with realistic retrofit cost */
+export function applySetIntersectionControl(
+  state: CityState,
+  nodeId: string,
+  control: IntersectionControl,
+): ActionResult {
+  const node = state.nodes.find((n) => n.id === nodeId);
+  if (!node) return { ok: false, message: 'Intersection not found', state };
+  const current = node.eng?.control ?? 'stop';
+  if (current === control) return { ok: false, message: `Already set to ${control}`, state };
+  const cost = control === 'roundabout' ? 1400 : control === 'signal' ? 800 : 120;
+  if (state.treasury < cost) {
+    return { ok: false, message: `Need $${cost.toLocaleString()} for ${control} retrofit`, state };
+  }
+  const nodes = state.nodes.map((n) =>
+    n.id === nodeId ? { ...n, controlOverride: control } : n,
+  );
+  const next = recomputeSimulation({ ...state, treasury: state.treasury - cost, nodes }, false);
+  const label =
+    control === 'roundabout'
+      ? 'Roundabout'
+      : control === 'signal'
+        ? 'Traffic Signal'
+        : 'All-Way Stop';
+  return { ok: true, message: `Converted junction to ${label} ($${cost.toLocaleString()})`, state: next };
+}
+
+/** Run peak-hour / future-growth demand stress test across the road network */
+export function applySetDemandMultiplier(state: CityState, mult: DemandScenario): CityState {
+  return recomputeSimulation(
+    {
+      ...state,
+      settings: { ...state.settings, demandMultiplier: mult },
+    },
+    false,
+  );
 }
 
 /** Validate and migrate persisted CityState JSON */

@@ -1,5 +1,9 @@
 export type ZoneType = 'residential' | 'commercial' | 'industrial';
 export type RoadType = 'local' | 'avenue' | 'highway';
+export type LosGrade = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
+export type IntersectionControl = 'none' | 'stop' | 'signal' | 'roundabout';
+export type OneWayMode = 'both' | 'forward' | 'reverse';
+export type DemandScenario = 1.0 | 1.3 | 1.6;
 
 export type FacilityKind =
   | 'wind_turbine'
@@ -31,7 +35,10 @@ export type OverlayId =
   | 'traffic'
   | 'land_value'
   | 'services'
-  | 'graph';
+  | 'graph'
+  | 'noise'
+  | 'safety'
+  | 'drainage';
 
 export type GameMode = 'title' | 'playing' | 'paused';
 export type SimSpeed = 0 | 1 | 2 | 3;
@@ -41,11 +48,44 @@ export interface Vec2 {
   z: number;
 }
 
+export interface NodeEngineering {
+  control: IntersectionControl;
+  los: LosGrade;
+  delaySec: number;
+  conflictPoints: number;
+  minAngleDeg: number;
+  skewWarning: boolean;
+  enteringVolume: number; // pcu/h
+  legCount: number;
+}
+
 export interface RoadNode {
   id: string;
   x: number;
   z: number;
   isGateway?: boolean;
+  /** Player override for intersection control (optional) */
+  controlOverride?: IntersectionControl;
+  /** Computed real-time civil engineering metrics */
+  eng?: NodeEngineering;
+}
+
+export interface EdgeEngineering {
+  los: LosGrade;
+  freeFlowSec: number;
+  travelTimeSec: number;
+  congestedSpeedKmh: number;
+  gradePct: number;
+  maxAllowedGradePct: number;
+  gradeWarning: boolean;
+  cutFillM3: number;
+  ssdMeters: number; // AASHTO stopping sight distance
+  noiseDba: number; // Leq dBA at 15m
+  runoffLs: number; // Rational method peak stormwater runoff (L/s)
+  floodRisk: 'low' | 'moderate' | 'high';
+  truckPct: number; // % heavy vehicles (2.0 PCE each)
+  pavementLifeYrs: number; // ESAL fatigue estimate
+  safetyScore: number; // 0..100
 }
 
 export interface RoadEdge {
@@ -54,16 +94,20 @@ export interface RoadEdge {
   to: string;
   type: RoadType;
   length: number;
-  capacity: number;
-  speedLimit: number;
+  capacity: number; // pcu/h
+  speedLimit: number; // km/h
   upkeep: number;
   isBridge?: boolean;
-  /** Simulated traffic volume per cycle */
+  /** Optional one-way traffic direction */
+  oneWay?: OneWayMode;
+  /** Simulated traffic volume in PCE (Passenger Car Units / hr) */
   trafficVolume: number;
-  /** 0..1+ congestion ratio (volume / capacity) */
+  /** 0..1+ volume-to-capacity (v/c) ratio */
   congestion: number;
   /** True when reachable from the highway entrance */
   connectedToHighway: boolean;
+  /** Computed real-time civil engineering metrics */
+  eng?: EdgeEngineering;
 }
 
 export interface ZoneLot {
@@ -193,6 +237,38 @@ export interface UtilitySummary {
   wasteDemand: number;
 }
 
+export interface NetworkEngineering {
+  networkLos: LosGrade;
+  avgDelaySec: number;
+  totalVkt: number; // vehicle-km / hr
+  totalVht: number; // vehicle-hours / hr
+  co2KgPerDay: number;
+  avgNoiseDba: number;
+  peakRunoffLs: number;
+  totalCutFillM3: number;
+  conflictPointsTotal: number;
+  bottlenecksCount: number; // edges with LOS E/F or nodes with LOS E/F
+  skewIntersections: number;
+  demandMultiplier: DemandScenario;
+  equilibriumIterations: number;
+}
+
+export interface BaselineSnapshot {
+  capturedAtLabel: string;
+  roadCount: number;
+  edgeIds: string[];
+  networkLos: LosGrade;
+  avgDelaySec: number;
+  totalVkt: number;
+  totalVht: number;
+  co2KgPerDay: number;
+  avgTrafficFlow: number;
+  conflictPointsTotal: number;
+  bottlenecksCount: number;
+  treasury: number;
+  stateCopy: CityState;
+}
+
 export interface CityMetrics {
   population: number;
   households: number;
@@ -211,6 +287,7 @@ export interface CityMetrics {
   demand: DemandBreakdown;
   economy: EconomySummary;
   utilities: UtilitySummary;
+  engineering?: NetworkEngineering;
 }
 
 export interface ProgressionState {
@@ -226,6 +303,7 @@ export interface CitySettings {
   muted: boolean;
   autosave: boolean;
   tutorialDismissed: boolean;
+  demandMultiplier?: DemandScenario;
 }
 
 export interface CityState {
@@ -252,6 +330,7 @@ export interface CityState {
 
 export type SelectionRef =
   | { kind: 'edge'; id: string }
+  | { kind: 'node'; id: string }
   | { kind: 'lot'; id: string }
   | { kind: 'facility'; id: string }
   | { kind: 'tile'; id: string }

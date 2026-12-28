@@ -1,5 +1,6 @@
 import {
   FastForward,
+  Gauge,
   Moon,
   Pause,
   Play,
@@ -20,9 +21,11 @@ interface TopBarProps {
   onToggleMute: () => void;
   onToggleBudget: () => void;
   onToggleCityPanel: () => void;
+  onToggleEngPanel: () => void;
   onOpenPause: () => void;
   budgetOpen: boolean;
   cityPanelOpen: boolean;
+  engPanelOpen: boolean;
 }
 
 export function TopBar({
@@ -33,9 +36,11 @@ export function TopBar({
   onToggleMute,
   onToggleBudget,
   onToggleCityPanel,
+  onToggleEngPanel,
   onOpenPause,
   budgetOpen,
   cityPanelOpen,
+  engPanelOpen,
 }: TopBarProps) {
   const { metrics, progression, treasury } = state;
   const net = metrics.economy.netBalance;
@@ -55,7 +60,7 @@ export function TopBar({
 
   return (
     <div
-      className="fixed top-3 left-1/2 -translate-x-1/2 z-20 flex items-center justify-between gap-2 md:gap-4 px-3 py-2 rounded-xl pointer-events-auto max-w-[96vw] overflow-x-auto dock-scroll"
+      className="fixed top-3 left-1/2 -translate-x-1/2 z-20 flex items-center justify-between gap-1.5 sm:gap-2 md:gap-3 px-2 sm:px-3 py-1.5 sm:py-2 rounded-xl pointer-events-auto max-w-[97vw] overflow-x-auto dock-scroll"
       style={{
         backgroundColor: 'var(--hud-bg)',
         border: '1px solid var(--hud-border)',
@@ -192,7 +197,25 @@ export function TopBar({
       </div>
 
       {/* Utility Icon Buttons */}
-      <div className="flex items-center gap-1 pl-1 border-l shrink-0" style={{ borderColor: 'rgba(244,241,234,0.14)' }}>
+      <div className="flex items-center gap-0.5 sm:gap-1 pl-1 border-l shrink-0" style={{ borderColor: 'rgba(244,241,234,0.14)' }}>
+        <button
+          type="button"
+          aria-label="Open civil engineering lab"
+          title="Engineering Lab"
+          onClick={(e) => {
+            onToggleEngPanel();
+            e.currentTarget.blur();
+          }}
+          className="h-7 sm:h-8 px-1.5 sm:px-2 rounded-md flex items-center gap-1 cursor-pointer hover:bg-white/10 text-[11px] font-semibold whitespace-nowrap"
+          style={{
+            color: engPanelOpen ? '#141c26' : '#e09f3e',
+            background: engPanelOpen ? '#e09f3e' : 'rgba(224,159,62,0.12)',
+            border: '1px solid rgba(224,159,62,0.45)',
+          }}
+        >
+          <Gauge className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden md:inline">Eng</span>
+        </button>
         <button
           type="button"
           aria-label={state.settings.nightMode ? 'Switch to daylight' : 'Switch to night mode'}
@@ -200,7 +223,7 @@ export function TopBar({
             onToggleNight();
             e.currentTarget.blur();
           }}
-          className="w-8 h-8 rounded-md flex items-center justify-center cursor-pointer hover:bg-white/10"
+          className="w-7 h-7 sm:w-8 sm:h-8 rounded-md flex items-center justify-center cursor-pointer hover:bg-white/10"
           style={{ color: '#f4f1ea' }}
         >
           {state.settings.nightMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -212,7 +235,7 @@ export function TopBar({
             onToggleMute();
             e.currentTarget.blur();
           }}
-          className="w-8 h-8 rounded-md flex items-center justify-center cursor-pointer hover:bg-white/10"
+          className="w-7 h-7 sm:w-8 sm:h-8 rounded-md flex items-center justify-center cursor-pointer hover:bg-white/10"
           style={{ color: '#f4f1ea' }}
         >
           {state.settings.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
@@ -224,7 +247,7 @@ export function TopBar({
             onToggleCityPanel();
             e.currentTarget.blur();
           }}
-          className="w-8 h-8 rounded-md flex items-center justify-center cursor-pointer hover:bg-white/10"
+          className="w-7 h-7 sm:w-8 sm:h-8 rounded-md flex items-center justify-center cursor-pointer hover:bg-white/10"
           style={{
             color: cityPanelOpen ? '#e09f3e' : '#f4f1ea',
             background: cityPanelOpen ? 'rgba(224,159,62,0.15)' : 'transparent',

@@ -41,9 +41,12 @@ interface BuildDockProps {
 
 const OVERLAY_OPTIONS: { id: OverlayId; label: string }[] = [
   { id: 'none', label: 'None' },
+  { id: 'traffic', label: 'LOS / Traffic' },
+  { id: 'safety', label: 'Safety' },
+  { id: 'noise', label: 'Noise' },
+  { id: 'drainage', label: 'Drainage' },
   { id: 'power', label: 'Power' },
   { id: 'water', label: 'Water' },
-  { id: 'traffic', label: 'Traffic' },
   { id: 'land_value', label: 'Land Value' },
   { id: 'services', label: 'Services' },
   { id: 'graph', label: 'Road Graph' },
@@ -251,7 +254,7 @@ export function BuildDock({
                       key={opt.id}
                       type="button"
                       onClick={() => onSelectOverlay(opt.id)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium shrink-0 whitespace-nowrap cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 whitespace-nowrap cursor-pointer"
                       style={{
                         backgroundColor: active ? '#e09f3e' : 'rgba(244,241,234,0.06)',
                         color: active ? '#141c26' : '#f4f1ea',

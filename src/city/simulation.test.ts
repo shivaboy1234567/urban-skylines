@@ -10,10 +10,24 @@ import {
   validateRoadPlacement,
 } from './roadGraph';
 import {
+  compareAgainstBaseline,
+  computeBprTravelTime,
+  computeConflictPoints,
+  computeNoiseDba,
+  computeSegmentGeometry,
+  computeStoppingSightDistance,
+  createBaselineSnapshot,
+  vcToLos,
+} from './engineering';
+import {
   applyBuildRoad,
   applyDeleteRoad,
   applyPaintZone,
   applyPlaceFacility,
+  applySetDemandMultiplier,
+  applySetIntersectionControl,
+  applySetRoadOneWay,
+  applySetRoadSpeedLimit,
   applySetTaxRates,
   applyUnlockTile,
   applyUpgradeRoad,
@@ -160,3 +174,93 @@ test('deleting a road prunes orphans and unlocking a tile enables building', () 
   const isolated = g.edges.find((e) => e.id !== 'e_gw')!;
   assert.equal(isolated.connectedToHighway, false);
 });
+
+test('BPR travel time increases monotonically with volume-to-capacity and LOS matches thresholds', () => {
+  const free = computeBprTravelTime(100, 50, 0, 200, 'avenue');
+  const mod = computeBprTravelTime(100, 50, 150, 200, 'avenue');
+  const sat = computeBprTravelTime(100, 50, 240, 200, 'avenue');
+
+  assert.ok(mod.travelTimeSec > free.travelTimeSec);
+  assert.ok(sat.travelTimeSec > mod.travelTimeSec);
+  assert.ok(sat.congestedSpeedKmh < mod.congestedSpeedKmh);
+  assert.equal(vcToLos(0.25), 'A');
+  assert.equal(vcToLos(0.65), 'C');
+  assert.equal(vcToLos(0.95), 'E');
+  assert.equal(vcToLos(1.15), 'F');
+});
+
+test('AASHTO stopping sight distance and grade warnings respond to speed and terrain elevation', () => {
+  const ssd50Flat = computeStoppingSightDistance(50, 0);
+  const ssd50Steep = computeStoppingSightDistance(50, 8);
+  const ssd90Flat = computeStoppingSightDistance(90, 0);
+
+  assert.ok(ssd50Steep > ssd50Flat, 'downhill grade must increase SSD');
+  assert.ok(ssd90Flat > ssd50Steep, 'higher speed must increase SSD');
+
+  const flatGeom = computeSegmentGeometry(-10, 10, 10, 10, 'local', 50, false);
+  assert.equal(flatGeom.gradeWarning, false);
+  assert.equal(flatGeom.gradePct, 0);
+
+  // Steep outer hill region beyond WORLD_HALF
+  const hillGeom = computeSegmentGeometry(85, 85, 118, 118, 'highway', 90, false);
+  assert.ok(hillGeom.cutFillM3 > 0, 'hillside alignment should estimate earthwork cut/fill');
+});
+
+test('roundabout retrofit cuts 4-way conflict points from 32 to 8 and updates intersection control', () => {
+  assert.equal(computeConflictPoints(4, 'stop'), 32);
+  assert.equal(computeConflictPoints(4, 'signal'), 18);
+  assert.equal(computeConflictPoints(4, 'roundabout'), 8);
+
+  let city = createBlankCity();
+  city = applyBuildRoad(city, { x: -16, z: 20 }, { x: 16, z: 20 }, 'local').state;
+  city = applyBuildRoad(city, { x: 0, z: 36 }, { x: 0, z: 4 }, 'local').state;
+  const junction = city.nodes.find((n) => Math.abs(n.x) < 0.5 && Math.abs(n.z - 20) < 0.5)!;
+  assert.ok(junction, '4-way junction should exist');
+
+  const beforeConflicts = city.metrics.engineering!.conflictPointsTotal;
+  const retrofit = applySetIntersectionControl(city, junction.id, 'roundabout');
+  assert.equal(retrofit.ok, true);
+  const afterNode = retrofit.state.nodes.find((n) => n.id === junction.id)!;
+  assert.equal(afterNode.eng?.control, 'roundabout');
+  assert.equal(afterNode.eng?.conflictPoints, 8);
+  assert.ok(retrofit.state.metrics.engineering!.conflictPointsTotal < beforeConflicts);
+});
+
+test('one-way conversion and speed limits affect equilibrium flow, noise, and SSD', () => {
+  const starter = createStarterCity();
+  const target = starter.edges.find((e) => e.id === 'e_main_1')!;
+  const origNoise = computeNoiseDba(target.trafficVolume, 15, 50);
+  const fastNoise = computeNoiseDba(target.trafficVolume, 15, 90);
+  assert.ok(fastNoise > origNoise, 'higher speed should raise roadway noise dBA');
+
+  const oneWayRes = applySetRoadOneWay(starter, target.id, 'forward');
+  assert.equal(oneWayRes.ok, true);
+  assert.equal(oneWayRes.state.edges.find((e) => e.id === target.id)!.oneWay, 'forward');
+
+  const spdRes = applySetRoadSpeedLimit(oneWayRes.state, target.id, 90);
+  assert.equal(spdRes.ok, true);
+  const updated = spdRes.state.edges.find((e) => e.id === target.id)!;
+  assert.equal(updated.speedLimit, 90);
+  assert.ok(updated.eng!.ssdMeters > target.eng!.ssdMeters, 'raising speed limit must raise SSD');
+});
+
+test('demand stress test scales VKT/delay and baseline comparison reports deltas', () => {
+  const baseCity = createStarterCity();
+  const snapshot = createBaselineSnapshot(baseCity);
+
+  const stressed = applySetDemandMultiplier(baseCity, 1.6);
+  assert.ok(
+    stressed.metrics.engineering!.totalVkt > baseCity.metrics.engineering!.totalVkt,
+    '1.6x demand should increase total VKT',
+  );
+  assert.ok(
+    stressed.metrics.engineering!.totalVht > baseCity.metrics.engineering!.totalVht,
+    '1.6x demand should increase total VHT',
+  );
+
+  const report = compareAgainstBaseline(snapshot, stressed);
+  assert.ok(report.deltaVkt > 0);
+  assert.ok(report.deltaVht > 0);
+  assert.equal(report.braessWarning, false, 'no road added so Braess warning should be false');
+});
+

@@ -6,6 +6,7 @@ import {
   ROAD_CATALOG,
   WORLD_HALF,
 } from './catalog';
+import { LOS_HEX, sampleElevation } from './engineering';
 import {
   buildFacilityMesh,
   buildLighthouseLandmark,
@@ -119,38 +120,9 @@ function detectSoftwareGl(): boolean {
   }
 }
 
-/** Shared terrain height helper so ground mesh, trees, and boulders sit flush everywhere */
+/** Shared terrain height helper delegated to pure civil engineering module */
 function sampleTerrainHeight(x: number, z: number): number {
-  const riverDist = Math.abs(x - riverCenterX(z)) - riverHalfWidth(z);
-  const edgeDist = Math.max(Math.abs(x) - WORLD_HALF, Math.abs(z) - WORLD_HALF, 0);
-
-  let h = 0;
-  if (edgeDist > 0) {
-    // Low rolling coastal foothills transitioning cleanly into sculpted distant peaks so the sky shines behind the skyline
-    const rolling =
-      Math.pow(Math.min(edgeDist / 115, 1.25), 1.55) * 10.5 +
-      Math.sin(x * 0.042 + 0.3) * Math.cos(z * 0.038 - 0.2) * Math.min(edgeDist * 0.11, 4.2);
-    const peaks =
-      edgeDist > 58
-        ? Math.pow(Math.min((edgeDist - 58) / 96, 1.3), 1.35) *
-          (14 + 12 * Math.abs(Math.sin(Math.atan2(z, x) * 5.0 + 0.8)))
-        : 0;
-    h = Math.max(0, rolling + peaks);
-  }
-
-  // Always carve a smooth valley gorge along the river channel so it runs cleanly to the horizon
-  if (riverDist < 10.5) {
-    const channelT = THREE.MathUtils.clamp((riverDist + 1.2) / 11.7, 0, 1);
-    const smooth = channelT * channelT * (3 - 2 * channelT);
-    const gorgeTarget = riverDist < 0 ? -0.95 : -0.1;
-    // Keep wide valley walls gently sloping away from the water even in the distant mountains
-    const maxWall = h * smooth + gorgeTarget * (1 - smooth);
-    h = Math.min(h, maxWall);
-    if (riverDist < 0.2) {
-      h = -0.95;
-    }
-  }
-  return h;
+  return sampleElevation(x, z);
 }
 
 export class CityEngine {
@@ -190,6 +162,7 @@ export class CityEngine {
   private buildingMeshes = new Map<string, { mesh: THREE.Group; sig: string; age: number }>();
   private facilityMeshes = new Map<string, { mesh: THREE.Group; kind: FacilityKind; age: number }>();
   private turbines: THREE.Object3D[] = [];
+  private signalHeads: { mat: THREE.MeshBasicMaterial; phase: number; axis: 'ns' | 'ew' }[] = [];
   private vehicles: VehicleAgent[] = [];
   private waterBumpOffset = 0;
   private elapsedTime = 0;
@@ -901,10 +874,28 @@ export class CityEngine {
 
   private getRoadOverlayColor(edge: RoadEdge): number | null {
     if (this.overlay === 'traffic') {
-      if (edge.congestion >= 0.85) return 0xc94a42;
-      if (edge.congestion >= 0.5) return 0xe0a13a;
-      if (edge.trafficVolume > 0) return 0x4ca66d;
-      return 0x6b7c8c;
+      if (edge.trafficVolume <= 0) return 0x6b7c8c;
+      const los = edge.eng?.los ?? 'A';
+      return LOS_HEX[los];
+    }
+    if (this.overlay === 'noise') {
+      const db = edge.eng?.noiseDba ?? 38;
+      if (db >= 68) return 0xdc2626;
+      if (db >= 60) return 0xf97316;
+      if (db >= 52) return 0xeab308;
+      return 0x38bdf8;
+    }
+    if (this.overlay === 'safety') {
+      const score = edge.eng?.safetyScore ?? 90;
+      if (score < 60) return 0xdc2626;
+      if (score < 78) return 0xf59e0b;
+      return 0x22c55e;
+    }
+    if (this.overlay === 'drainage') {
+      const risk = edge.eng?.floodRisk ?? 'low';
+      if (risk === 'high') return 0xef4444;
+      if (risk === 'moderate') return 0x0ea5e9;
+      return 0x10b981;
     }
     if (this.overlay === 'graph') {
       return edge.connectedToHighway ? 0x3b8ec4 : 0xd9534f;
@@ -914,6 +905,7 @@ export class CityEngine {
 
   private rebuildRoads() {
     this.clearGroup(this.roadGroup);
+    this.signalHeads = [];
     const nodeMap = getNodeMap(this.cityState.nodes);
     const adj = buildAdjacency(this.cityState.edges);
 
@@ -1000,6 +992,27 @@ export class CityEngine {
             cw2.position.set(0, deckY + 0.028, cwOffset);
             edgeGroup.add(cw2);
           }
+        }
+      }
+
+      // One-way directional arrow chevrons painted along one-way carriageways
+      if (e.oneWay && e.oneWay !== 'both') {
+        const arrowCount = Math.max(1, Math.floor(len / 10));
+        const arrowMat = new THREE.MeshBasicMaterial({
+          color: 0xf4f1ea,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        for (let ai = 1; ai <= arrowCount; ai++) {
+          const az = -len * 0.5 + (ai / (arrowCount + 1)) * len;
+          const cone = new THREE.Mesh(new THREE.ConeGeometry(0.62, 1.35, 3), arrowMat);
+          cone.userData.ownMat = ai === 1;
+          cone.rotation.x = e.oneWay === 'forward' ? Math.PI / 2 : -Math.PI / 2;
+          cone.scale.set(1, 1, 0.08);
+          cone.position.set(0, deckY + 0.04, az);
+          edgeGroup.add(cone);
         }
       }
 
@@ -1121,6 +1134,69 @@ export class CityEngine {
       pad.receiveShadow = true;
       this.roadGroup.add(pad);
 
+      // Physical 3D Roundabout island when intersection control is set to roundabout
+      const ctrl = n.eng?.control;
+      if (!bridgeNode && ctrl === 'roundabout' && incident.length >= 3) {
+        const apron = new THREE.Mesh(
+          new THREE.CylinderGeometry(maxW * 0.85, maxW * 0.9, 0.13, 24),
+          padMat,
+        );
+        apron.position.set(n.x, 0.068, n.z);
+        this.roadGroup.add(apron);
+
+        const curb = new THREE.Mesh(
+          new THREE.CylinderGeometry(maxW * 0.42, maxW * 0.46, 0.24, 20),
+          this.mats.sidewalk,
+        );
+        curb.position.set(n.x, 0.18, n.z);
+        this.roadGroup.add(curb);
+
+        const turf = new THREE.Mesh(
+          new THREE.CylinderGeometry(maxW * 0.36, maxW * 0.36, 0.26, 20),
+          this.mats.roofGreen,
+        );
+        turf.position.set(n.x, 0.2, n.z);
+        this.roadGroup.add(turf);
+
+        const bush = new THREE.Mesh(
+          new THREE.DodecahedronGeometry(0.65, 0),
+          this.mats.foliageBright,
+        );
+        bush.position.set(n.x, 0.72, n.z);
+        this.roadGroup.add(bush);
+      }
+
+      // Compact animated traffic signal heads at signalized junctions
+      if (!bridgeNode && ctrl === 'signal' && incident.length >= 3) {
+        const phase = Math.abs(Math.sin(n.x * 0.17 + n.z * 0.23)) * 12;
+        for (const [ox, oz, axis] of [
+          [maxW * 0.58, maxW * 0.58, 'ns'],
+          [-maxW * 0.58, -maxW * 0.58, 'ew'],
+        ] as [number, number, 'ns' | 'ew'][]) {
+          const pole = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.06, 0.08, 2.9, 6),
+            this.mats.steelDark,
+          );
+          pole.position.set(n.x + ox, 1.5, n.z + oz);
+          this.roadGroup.add(pole);
+
+          const head = new THREE.Mesh(
+            new THREE.BoxGeometry(0.32, 0.72, 0.32),
+            this.mats.steelDark,
+          );
+          head.position.set(n.x + ox, 3.05, n.z + oz);
+          this.roadGroup.add(head);
+
+          const lensMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+          const lens = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 8), lensMat);
+          lens.userData.ownMat = true;
+          lens.position.set(n.x + ox, 3.05, n.z + oz);
+          this.roadGroup.add(lens);
+          this.signalHeads.push({ mat: lensMat, phase, axis });
+        }
+      }
+
+      // Overlay node markers (graph connectivity / safety conflict & skew / LOS delay)
       if (this.overlay === 'graph') {
         const marker = new THREE.Mesh(
           new THREE.SphereGeometry(0.75, 10, 10),
@@ -1129,6 +1205,37 @@ export class CityEngine {
         marker.userData.ownMat = true;
         marker.position.set(n.x, 1.2, n.z);
         this.roadGroup.add(marker);
+      } else if (this.overlay === 'safety' && n.eng && n.eng.legCount >= 3) {
+        const danger = n.eng.skewWarning || n.eng.conflictPoints >= 24;
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(maxW * 0.65, maxW * 0.92, 24),
+          new THREE.MeshBasicMaterial({
+            color: danger ? 0xef4444 : n.eng.control === 'roundabout' ? 0x22c55e : 0xeab308,
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.85,
+            depthWrite: false,
+          }),
+        );
+        ring.userData.ownMat = true;
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(n.x, 0.24, n.z);
+        this.roadGroup.add(ring);
+      } else if (this.overlay === 'traffic' && n.eng && n.eng.legCount >= 3 && n.eng.enteringVolume > 0) {
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(maxW * 0.44, maxW * 0.66, 24),
+          new THREE.MeshBasicMaterial({
+            color: LOS_HEX[n.eng.los],
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.9,
+            depthWrite: false,
+          }),
+        );
+        ring.userData.ownMat = true;
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(n.x, 0.23, n.z);
+        this.roadGroup.add(ring);
       }
     }
   }
@@ -1350,6 +1457,14 @@ export class CityEngine {
         this.selectionRing.visible = true;
         return;
       }
+    } else if (this.selection.kind === 'node') {
+      const n = this.cityState.nodes.find((item) => item.id === this.selection!.id);
+      if (n) {
+        this.selectionRing.position.set(n.x, 0.26, n.z);
+        this.selectionRing.scale.setScalar(1.25);
+        this.selectionRing.visible = true;
+        return;
+      }
     }
     this.selectionRing.visible = false;
   }
@@ -1448,12 +1563,16 @@ export class CityEngine {
 
         if (shouldEmit) {
           this.lastHoverEmit = now;
+          const engSuffix = ` · ${check.gradePct}% grade · SSD ${check.ssdMeters}m · ${check.cutFillM3}m³`;
+          const gradeWarn = check.gradeWarning
+            ? `Steep grade (max ${check.maxAllowedGradePct}%)`
+            : undefined;
           this.callbacks.onHoverFeedback({
             active: true,
-            label: `${check.isBridge ? 'Bridge' : spec.label} · ${Math.round(check.length)}m`,
+            label: `${check.isBridge ? 'Bridge' : spec.label} · ${Math.round(check.length)}m${engSuffix}`,
             valid: check.valid,
             cost: check.cost,
-            reason: check.reason,
+            reason: check.reason || gradeWarn,
             screenX: this.hoverScreen.x,
             screenY: this.hoverScreen.y,
             isRoadDraft: true,
@@ -1571,11 +1690,19 @@ export class CityEngine {
   }
 
   private pickTargetAt(world: Vec2): SelectionRef {
+    // 1. Facilities
     for (const f of this.cityState.facilities) {
       if (Math.hypot(f.x - world.x, f.z - world.z) < 2.2) {
         return { kind: 'facility', id: f.id };
       }
     }
+    // 2. Multi-leg intersections (clickable so engineers can inspect delay, skew & toggle roundabout/signal!)
+    for (const n of this.cityState.nodes) {
+      if ((n.eng?.legCount ?? 0) >= 3 && Math.hypot(n.x - world.x, n.z - world.z) < 3.4) {
+        return { kind: 'node', id: n.id };
+      }
+    }
+    // 3. Zoned lots / buildings
     const cell = worldToCell(world.x, world.z);
     const lot = this.cityState.lots.find((l) => l.cx === cell.cx && l.cz === cell.cz);
     if (lot) {
@@ -1949,7 +2076,21 @@ export class CityEngine {
       }
     }
 
-    // Advance vehicle agents along actual road graph edges
+    // Cycle animated traffic signal heads (Green / Amber / Red)
+    for (const sh of this.signalHeads) {
+      const cycle = (this.elapsedTime + sh.phase) % 12;
+      const inNs = cycle < 5.0;
+      const inNsAmber = cycle >= 5.0 && cycle < 6.0;
+      const inEw = cycle >= 6.0 && cycle < 11.0;
+      const inEwAmber = cycle >= 11.0;
+      if (sh.axis === 'ns') {
+        sh.mat.color.setHex(inNs ? 0x22c55e : inNsAmber ? 0xf59e0b : 0xef4444);
+      } else {
+        sh.mat.color.setHex(inEw ? 0x22c55e : inEwAmber ? 0xf59e0b : 0xef4444);
+      }
+    }
+
+    // Advance vehicle agents along road graph obeying BPR speeds, one-way rules & signal queues
     if (this.vehicles.length === 0) return;
     const nodeMap = getNodeMap(this.cityState.nodes);
     const adj = buildAdjacency(this.cityState.edges);
@@ -1968,13 +2109,37 @@ export class CityEngine {
       const b = nodeMap.get(edge.to);
       if (!a || !b) continue;
 
-      const congestionSlow = 1 - Math.min(0.65, edge.congestion * 0.55);
-      const step = ((v.speed * congestionSlow * Math.max(0.25, simMul)) / Math.max(1, edge.length)) * dt;
+      // Enforce red-light stop queue when approaching a signalized node
+      const headingTo = v.dir === 1 ? b : a;
+      const distToEnd = (v.dir === 1 ? 1 - v.t : v.t) * edge.length;
+      let stoppedAtRed = false;
+      if (headingTo.eng?.control === 'signal' && distToEnd > 2.2 && distToEnd < 5.2) {
+        const phase = Math.abs(Math.sin(headingTo.x * 0.17 + headingTo.z * 0.23)) * 12;
+        const cycle = (this.elapsedTime + phase) % 12;
+        const isNsApproach = Math.abs(b.z - a.z) >= Math.abs(b.x - a.x);
+        const green = isNsApproach ? cycle < 5.0 : cycle >= 6.0 && cycle < 11.0;
+        if (!green) stoppedAtRed = true;
+      }
+
+      // Scale vehicle speed directly by real BPR congestedSpeed / posted speedLimit ratio
+      const speedRatio = edge.eng
+        ? Math.max(0.22, edge.eng.congestedSpeedKmh / Math.max(20, edge.speedLimit))
+        : 1 - Math.min(0.65, edge.congestion * 0.55);
+      const roundaboutSlow = headingTo.eng?.control === 'roundabout' && distToEnd < 6 ? 0.62 : 1;
+      const step = stoppedAtRed
+        ? 0
+        : ((v.speed * speedRatio * roundaboutSlow * Math.max(0.25, simMul)) / Math.max(1, edge.length)) * dt;
       v.t += step * v.dir;
 
       if (v.t >= 1 || v.t <= 0) {
         const arrivalNodeId = v.t >= 1 ? edge.to : edge.from;
-        const options = (adj.get(arrivalNodeId) || []).filter((opt) => opt.edge.id !== edge!.id);
+        const options = (adj.get(arrivalNodeId) || []).filter((opt) => {
+          if (opt.edge.id === edge!.id) return false;
+          // Obey one-way direction restrictions
+          if (opt.edge.oneWay === 'forward' && opt.edge.from !== arrivalNodeId) return false;
+          if (opt.edge.oneWay === 'reverse' && opt.edge.to !== arrivalNodeId) return false;
+          return true;
+        });
         if (options.length > 0) {
           const pick = options[Math.floor(Math.random() * options.length)];
           v.edgeId = pick.edge.id;
@@ -1986,7 +2151,10 @@ export class CityEngine {
             v.t = 0.98;
           }
         } else {
-          v.dir = v.dir === 1 ? -1 : 1;
+          // Dead end: only U-turn if road allows both ways
+          if (!edge.oneWay || edge.oneWay === 'both') {
+            v.dir = v.dir === 1 ? -1 : 1;
+          }
           v.t = THREE.MathUtils.clamp(v.t, 0.02, 0.98);
         }
         edge = edgeMap.get(v.edgeId)!;

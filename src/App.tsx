@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { cityAudio } from './city/audio';
 import { CityEngine, type HoverFeedback } from './city/CityEngine';
+import { createBaselineSnapshot } from './city/engineering';
 import { createBlankCity, createStarterCity } from './city/presets';
 import {
   applyAddDistrict,
@@ -10,6 +11,10 @@ import {
   applyEraseZone,
   applyPaintZone,
   applyPlaceFacility,
+  applySetDemandMultiplier,
+  applySetIntersectionControl,
+  applySetRoadOneWay,
+  applySetRoadSpeedLimit,
   applySetTaxRates,
   applyUnlockTile,
   applyUpgradeRoad,
@@ -19,10 +24,14 @@ import {
 } from './city/simulation';
 import type {
   ActionResult,
+  BaselineSnapshot,
   CityState,
+  DemandScenario,
   District,
   FacilityKind,
   GameMode,
+  IntersectionControl,
+  OneWayMode,
   OverlayId,
   RoadType,
   SelectionRef,
@@ -36,6 +45,7 @@ import { BudgetPanel } from './components/BudgetPanel';
 import { BuildDock, type DockCategory } from './components/BuildDock';
 import { CityPanel } from './components/CityPanel';
 import { ContextInspector } from './components/ContextInspector';
+import { EngineeringPanel } from './components/EngineeringPanel';
 import { PauseModal } from './components/PauseModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TopBar } from './components/TopBar';
@@ -66,6 +76,8 @@ export default function App() {
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
   const [cityPanelOpen, setCityPanelOpen] = useState(false);
+  const [engPanelOpen, setEngPanelOpen] = useState(false);
+  const [baseline, setBaseline] = useState<BaselineSnapshot | null>(null);
   const [hoverFeedback, setHoverFeedback] = useState<HoverFeedback | null>(null);
   const [isDraftingRoad, setIsDraftingRoad] = useState(false);
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'warn' | 'err' } | null>(null);
@@ -275,6 +287,7 @@ export default function App() {
     setUndoStack([]);
     setRedoStack([]);
     setSelection(null);
+    setBaseline(null);
     setTool('road_local');
     setCategory('roads');
     dirtyRef.current = true;
@@ -290,6 +303,7 @@ export default function App() {
     setUndoStack([]);
     setRedoStack([]);
     setSelection(null);
+    setBaseline(null);
     engineRef.current?.resetCamera();
     showToast('Loaded Harbourview starter city', 'info');
   }, [showToast]);
@@ -338,9 +352,10 @@ export default function App() {
         return;
       }
       if (e.code === 'Escape') {
-        if (budgetOpen || cityPanelOpen) {
+        if (budgetOpen || cityPanelOpen || engPanelOpen) {
           setBudgetOpen(false);
           setCityPanelOpen(false);
+          setEngPanelOpen(false);
         } else if (selection) {
           setSelection(null);
         } else if (tool !== 'inspect' && !isDraftingRoad) {
@@ -353,7 +368,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [startPlaying, handleUndo, handleRedo, budgetOpen, cityPanelOpen, selection, tool, isDraftingRoad]);
+  }, [startPlaying, handleUndo, handleRedo, budgetOpen, cityPanelOpen, engPanelOpen, selection, tool, isDraftingRoad]);
 
   const handleSelectCategory = (cat: DockCategory) => {
     cityAudio.click();
@@ -407,14 +422,22 @@ export default function App() {
             onToggleBudget={() => {
               setBudgetOpen((v) => !v);
               setCityPanelOpen(false);
+              setEngPanelOpen(false);
             }}
             onToggleCityPanel={() => {
               setCityPanelOpen((v) => !v);
               setBudgetOpen(false);
+              setEngPanelOpen(false);
+            }}
+            onToggleEngPanel={() => {
+              setEngPanelOpen((v) => !v);
+              setBudgetOpen(false);
+              setCityPanelOpen(false);
             }}
             onOpenPause={() => setMode('paused')}
             budgetOpen={budgetOpen}
             cityPanelOpen={cityPanelOpen}
+            engPanelOpen={engPanelOpen}
           />
 
           <BuildDock
@@ -445,6 +468,15 @@ export default function App() {
             selection={selection}
             onClose={() => setSelection(null)}
             onUpgradeRoad={(id, rt) => commitAction(applyUpgradeRoad(cityRef.current, id, rt), 'road')}
+            onSetRoadOneWay={(id, mode: OneWayMode) =>
+              commitAction(applySetRoadOneWay(cityRef.current, id, mode), 'road')
+            }
+            onSetRoadSpeedLimit={(id, spd: number) =>
+              commitAction(applySetRoadSpeedLimit(cityRef.current, id, spd), 'road')
+            }
+            onSetIntersectionControl={(nodeId, ctrl: IntersectionControl) =>
+              commitAction(applySetIntersectionControl(cityRef.current, nodeId, ctrl), 'road')
+            }
             onDeleteRoad={(id) => {
               commitAction(applyDeleteRoad(cityRef.current, id), 'demolish');
               setSelection(null);
@@ -462,6 +494,38 @@ export default function App() {
               setSelection(null);
             }}
           />
+
+          {engPanelOpen && (
+            <EngineeringPanel
+              state={city}
+              baseline={baseline}
+              onCaptureBaseline={() => {
+                cityAudio.click();
+                setBaseline(createBaselineSnapshot(cityRef.current));
+                showToast('Baseline snapshot captured for impact study', 'info');
+              }}
+              onRevertBaseline={() => {
+                if (!baseline) return;
+                cityAudio.click();
+                setUndoStack((prev) => [...prev.slice(-MAX_UNDO + 1), cityRef.current]);
+                setCity(recomputeSimulation(JSON.parse(JSON.stringify(baseline.stateCopy)) as CityState, false));
+                dirtyRef.current = true;
+                setSelection(null);
+                showToast('Reverted city to baseline snapshot', 'info');
+              }}
+              onSetDemandMultiplier={(mult: DemandScenario) => {
+                cityAudio.click();
+                setCity((prev) => applySetDemandMultiplier(prev, mult));
+                showToast(`Stress test scenario: ${mult.toFixed(1)}× demand`, 'info');
+              }}
+              onFocusItem={(sel, x, z) => {
+                cityAudio.click();
+                setSelection(sel);
+                engineRef.current?.focusWorld(x, z, 36);
+              }}
+              onClose={() => setEngPanelOpen(false)}
+            />
+          )}
 
           {budgetOpen && (
             <BudgetPanel

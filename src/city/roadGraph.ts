@@ -5,6 +5,7 @@ import {
   SNAP_RADIUS,
   WORLD_HALF,
 } from './catalog';
+import { computeSegmentGeometry } from './engineering';
 import type { CityState, RoadEdge, RoadNode, RoadType, SnapResult, Vec2 } from './types';
 
 /** River meanders along the eastern edge of the central valley (x around +22..+30) */
@@ -155,10 +156,11 @@ export function edgeCrossesRiver(ax: number, az: number, bx: number, bz: number)
   return false;
 }
 
-export function computeRoadCost(length: number, type: RoadType, isBridge: boolean): number {
+export function computeRoadCost(length: number, type: RoadType, isBridge: boolean, cutFillM3 = 0): number {
   const spec = ROAD_CATALOG[type];
   const base = length * spec.costPerMeter;
-  return Math.round(isBridge ? base * 1.9 : base);
+  const gradingCost = isBridge ? 0 : cutFillM3 * 0.2;
+  return Math.round((isBridge ? base * 1.9 : base) + gradingCost);
 }
 
 /** Check if a point lies inside an unlocked map tile */
@@ -176,16 +178,38 @@ export function validateRoadPlacement(
   start: Vec2,
   end: Vec2,
   type: RoadType,
-): { valid: boolean; reason?: string; cost: number; length: number; isBridge: boolean } {
+): {
+  valid: boolean;
+  reason?: string;
+  cost: number;
+  length: number;
+  isBridge: boolean;
+  gradePct: number;
+  maxAllowedGradePct: number;
+  gradeWarning: boolean;
+  cutFillM3: number;
+  ssdMeters: number;
+} {
   const length = dist2D(start.x, start.z, end.x, end.z);
   const isBridge = edgeCrossesRiver(start.x, start.z, end.x, end.z);
-  const cost = computeRoadCost(length, type, isBridge);
+  const geom = computeSegmentGeometry(start.x, start.z, end.x, end.z, type, undefined, isBridge);
+  const cost = computeRoadCost(length, type, isBridge, geom.cutFillM3);
+  const baseMeta = {
+    cost,
+    length,
+    isBridge,
+    gradePct: geom.gradePct,
+    maxAllowedGradePct: geom.maxAllowedGradePct,
+    gradeWarning: geom.gradeWarning,
+    cutFillM3: geom.cutFillM3,
+    ssdMeters: geom.ssdMeters,
+  };
 
   if (length < MIN_ROAD_LENGTH) {
-    return { valid: false, reason: `Road too short (min ${MIN_ROAD_LENGTH}m)`, cost, length, isBridge };
+    return { valid: false, reason: `Road too short (min ${MIN_ROAD_LENGTH}m)`, ...baseMeta };
   }
   if (length > MAX_ROAD_LENGTH) {
-    return { valid: false, reason: `Road too long (max ${MAX_ROAD_LENGTH}m)`, cost, length, isBridge };
+    return { valid: false, reason: `Road too long (max ${MAX_ROAD_LENGTH}m)`, ...baseMeta };
   }
   if (
     Math.abs(start.x) > WORLD_HALF - 2 ||
@@ -193,7 +217,7 @@ export function validateRoadPlacement(
     Math.abs(end.x) > WORLD_HALF - 2 ||
     Math.abs(end.z) > WORLD_HALF - 2
   ) {
-    return { valid: false, reason: 'Outside map boundary', cost, length, isBridge };
+    return { valid: false, reason: 'Outside map boundary', ...baseMeta };
   }
 
   // Require both ends & midpoint inside unlocked tiles
@@ -204,7 +228,7 @@ export function validateRoadPlacement(
     !isPointUnlocked(state, end.x, end.z) ||
     !isPointUnlocked(state, midX, midZ)
   ) {
-    return { valid: false, reason: 'Unlock this map tile first', cost, length, isBridge };
+    return { valid: false, reason: 'Unlock this map tile first', ...baseMeta };
   }
 
   // Check unlocked stage
@@ -213,15 +237,13 @@ export function validateRoadPlacement(
     return {
       valid: false,
       reason: `Unlocks at Stage ${spec.unlockStage}`,
-      cost,
-      length,
-      isBridge,
+      ...baseMeta,
     };
   }
 
   // Reject endpoints sitting directly in deep river (bridges must span bank-to-bank)
   if (isRiverAt(start.x, start.z) || isRiverAt(end.x, end.z)) {
-    return { valid: false, reason: 'Road endpoints must be on dry land', cost, length, isBridge };
+    return { valid: false, reason: 'Road endpoints must be on dry land', ...baseMeta };
   }
 
   // Check duplicate edge between identical snapped endpoints
@@ -233,7 +255,7 @@ export function validateRoadPlacement(
     const sameForward = dist2D(a.x, a.z, start.x, start.z) < 1.2 && dist2D(b.x, b.z, end.x, end.z) < 1.2;
     const sameBack = dist2D(a.x, a.z, end.x, end.z) < 1.2 && dist2D(b.x, b.z, start.x, start.z) < 1.2;
     if (sameForward || sameBack) {
-      return { valid: false, reason: 'Road already exists here', cost, length, isBridge };
+      return { valid: false, reason: 'Road already exists here', ...baseMeta };
     }
   }
 
@@ -241,13 +263,11 @@ export function validateRoadPlacement(
     return {
       valid: false,
       reason: `Insufficient funds (need $${cost.toLocaleString()})`,
-      cost,
-      length,
-      isBridge,
+      ...baseMeta,
     };
   }
 
-  return { valid: true, cost, length, isBridge };
+  return { valid: true, ...baseMeta };
 }
 
 function makeEdge(
