@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+:root {
+  --font-display: 'Outfit', system-ui, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --hud-bg: rgba(18, 25, 34, 0.90);
+  --hud-bg-solid: #141c26;
+  --hud-border: rgba(244, 241, 234, 0.14);
+  --hud-text: #f4f1ea;
+  --hud-muted: rgba(244, 241, 234, 0.68);
+  --accent: #e09f3e;
+  --accent-ink: #141c26;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  background: #b8d6ea;
+  color: var(--hud-text);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Custom thin range sliders for tax/budget controls */
+input[type='range'].city-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(244, 241, 234, 0.18);
+  cursor: pointer;
+}
+
+input[type='range'].city-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #e09f3e;
+  border: 2px solid #141c26;
+}
+
+input[type='range'].city-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #e09f3e;
+  border: 2px solid #141c26;
+}
+
+/* Subtle horizontal scrollbars for narrow mobile dock */
+.dock-scroll::-webkit-scrollbar {
+  display: none;
+}
+.dock-scroll {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
